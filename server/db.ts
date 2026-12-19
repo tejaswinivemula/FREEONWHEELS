@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { computeRiderBadge, computeSafeUntilIso, PLATES_PER_KG } from '../src/shared/matching';
 import {
   ApprovalStatus,
@@ -23,13 +24,18 @@ import {
   UserRole,
 } from '../src/shared/types';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(MODULE_DIR, '..');
+const DATA_DIR = path.join(PROJECT_ROOT, 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
 const DB_PATH = path.join(DATA_DIR, 'annadaan.db');
 export const db = new DatabaseSync(DB_PATH);
+db.exec('PRAGMA busy_timeout = 5000;');
+db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA foreign_keys = ON;');
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -47,7 +53,10 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 export function initDatabase(): void {
-  const schemaPath = path.resolve(process.cwd(), 'db/schema.sql');
+  const schemaCandidate = path.join(PROJECT_ROOT, 'db', 'schema.sql');
+  const schemaPath = fs.existsSync(schemaCandidate)
+    ? schemaCandidate
+    : path.resolve(process.cwd(), 'db/schema.sql');
   const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
   db.exec(schemaSql);
   seedDatabaseIfEmpty();

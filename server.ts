@@ -223,53 +223,103 @@ async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
 
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
+
   const server = http.createServer(app);
+  const allowedOrigins = process.env.APP_URL
+    ? [process.env.APP_URL.replace(/\/$/, '')]
+    : [];
   const io = new SocketIOServer(server, {
-    cors: { origin: false },
+    cors: {
+      origin: (origin, callback) => {
+        // Allow same-origin requests (no Origin header) and configured APP_URL
+        if (!origin) return callback(null, true);
+        if (allowedOrigins.includes(origin.replace(/\/$/, ''))) return callback(null, true);
+        if (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')) {
+          return callback(null, true);
+        }
+        return callback(null, false);
+      },
+      credentials: false,
+    },
   });
 
   io.on('connection', (socket) => {
-    socket.emit('state:sync', buildBootstrapPayload());
+    try {
+      socket.emit('state:sync', buildBootstrapPayload());
+    } catch (err) {
+      console.error('Failed to send initial state:sync over socket:', err);
+      socket.emit('state:error', { error: 'Could not load live data from database.' });
+    }
   });
 
   // Periodically cascade timed-out 60s rider offers and expire 3h+ stale batches
   setInterval(() => {
-    const nowIso = new Date().toISOString();
-    const nowMs = Date.now();
+    try {
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
 
-    const expiredOffers = db
-      .prepare("SELECT id, donation_id FROM dispatch_offers WHERE status = 'pending' AND expires_at <= ?")
-      .all(nowIso) as Array<{ id: string; donation_id: string }>;
+      const expiredOffers = db
+        .prepare("SELECT id, donation_id FROM dispatch_offers WHERE status = 'pending' AND expires_at <= ?")
+        .all(nowIso) as Array<{ id: string; donation_id: string }>;
 
-    if (expiredOffers.length > 0) {
-      const markTimeout = db.prepare("UPDATE dispatch_offers SET status = 'timed_out' WHERE id = ?");
-      const touchedDonations = new Set<string>();
-      for (const off of expiredOffers) {
-        markTimeout.run(off.id);
-        touchedDonations.add(off.donation_id);
+      if (expiredOffers.length > 0) {
+        const markTimeout = db.prepare("UPDATE dispatch_offers SET status = 'timed_out' WHERE id = ?");
+        const touchedDonations = new Set<string>();
+        for (const off of expiredOffers) {
+          markTimeout.run(off.id);
+          touchedDonations.add(off.donation_id);
+        }
+        for (const donId of touchedDonations) {
+          createNextDispatchOffersForDonation(donId, io);
+        }
       }
-      for (const donId of touchedDonations) {
-        createNextDispatchOffersForDonation(donId, io);
-      }
-    }
 
-    const activeDonations = getAllDonations().filter(
-      (d) => d.status === DonationStatus.DISPATCHING && isBatchExpired(d.safeUntil, nowMs)
-    );
-    if (activeDonations.length > 0) {
-      const expireStmt = db.prepare("UPDATE donations SET status = 'expired' WHERE id = ?");
-      const cancelOffers = db.prepare("UPDATE dispatch_offers SET status = 'cancelled' WHERE donation_id = ? AND status = 'pending'");
-      for (const d of activeDonations) {
-        expireStmt.run(d.id);
-        cancelOffers.run(d.id);
+      const activeDonations = getAllDonations().filter(
+        (d) => d.status === DonationStatus.DISPATCHING && isBatchExpired(d.safeUntil, nowMs)
+      );
+      if (activeDonations.length > 0) {
+        const expireStmt = db.prepare("UPDATE donations SET status = 'expired' WHERE id = ?");
+        const cancelOffers = db.prepare("UPDATE dispatch_offers SET status = 'cancelled' WHERE donation_id = ? AND status = 'pending'");
+        for (const d of activeDonations) {
+          expireStmt.run(d.id);
+          cancelOffers.run(d.id);
+        }
+        io.emit('state:sync', buildBootstrapPayload());
       }
-      io.emit('state:sync', buildBootstrapPayload());
+    } catch (err) {
+      console.error('Background dispatch ticker error:', err);
     }
   }, 5000);
 
+  // Health check endpoint to confirm server and SQLite connectivity
+  app.get('/api/health', (_req, res) => {
+    try {
+      db.prepare('SELECT 1 AS ok').get();
+      res.json({
+        status: 'ok',
+        database: 'connected',
+        uptimeSeconds: Math.round(process.uptime()),
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('Health check DB failure:', err);
+      res.status(503).json({ status: 'error', database: 'unavailable' });
+    }
+  });
+
   // Public bootstrap endpoint
   app.get('/api/bootstrap', (_req, res) => {
-    res.json(buildBootstrapPayload());
+    try {
+      res.json(buildBootstrapPayload());
+    } catch (err) {
+      console.error('Failed to build /api/bootstrap payload:', err);
+      res.status(500).json({ error: 'Database temporarily unavailable. Please try again.' });
+    }
   });
 
   // Auth routes
@@ -834,6 +884,25 @@ async function startServer(): Promise<void> {
     db.prepare('UPDATE users SET approval_status = ? WHERE id = ?').run(status, userId);
     io.emit('state:sync', buildBootstrapPayload());
     res.json({ user: getUserById(userId) });
+  });
+
+  // Always return structured JSON for unmatched /api/* endpoints instead of index.html
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
+  // Express JSON error handler for malformed payloads or unexpected route errors
+  app.use((err: Error & { status?: number; type?: string }, req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api')) {
+      next(err);
+      return;
+    }
+    if (err.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid JSON request body' });
+      return;
+    }
+    console.error('Unhandled API error:', err);
+    res.status(err.status || 500).json({ error: 'Server error while handling your request. Please try again.' });
   });
 
   if (process.env.NODE_ENV !== 'production') {
