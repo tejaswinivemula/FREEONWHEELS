@@ -1,0 +1,6 @@
+{
+  "name": "AnnaDaan Rush",
+  "description": "Real-time food rescue platform connecting restaurants and wedding hosts with nearby delivery riders and community shelters.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
